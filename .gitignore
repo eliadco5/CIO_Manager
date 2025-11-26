@@ -1,0 +1,47 @@
+# Build outputs
+bin/
+obj/
+dist/
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.idea/
+
+# NuGet
+*.nupkg
+**/packages/*
+!**/packages/build/
+
+# Logs
+logs/
+*.log
+
+# OS
+Thumbs.db
+.DS_Store
+
+# User-specific
+*.rsuser
+*.userprefs
+
+# Test results
+TestResults/
+coverage/
+
+# Secrets
+appsettings.*.json
+!appsettings.json
+!appsettings.Development.json
+!appsettings.Testing.json
+!appsettings.ProcessKillTest.json
+
+# PowerBuilder compiled files
+*.pbd
+
+# PowerBuilder code
+PB/
