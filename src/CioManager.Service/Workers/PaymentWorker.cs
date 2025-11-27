@@ -28,20 +28,6 @@ public class PaymentWorker : BackgroundService
     {
         _logger.LogInformation("Payment Worker starting...");
         
-        // Startup cleanup
-        if (_settings.StaleProcessCleanupOnStartup)
-        {
-            _logger.LogInformation("Performing startup cleanup of stale process IDs...");
-            try
-            {
-                await _repository.ClearStaleProcessIdsAsync(stoppingToken);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to clean up stale process IDs on startup");
-            }
-        }
-        
         // Verify database connection
         if (!await _repository.TestConnectionAsync(stoppingToken))
         {
@@ -118,4 +104,3 @@ public class PaymentWorker : BackgroundService
         _logger.LogWarning("Shutdown timeout reached. {Count} processes may be terminated.", status.RunningProcesses);
     }
 }
-

@@ -1,6 +1,5 @@
 using CioManager.Service.Configuration;
 using CioManager.Service.Data;
-using CioManager.Service.Models;
 using CioManager.Service.Services.Execution;
 using CioManager.Service.Services.Tracking;
 using Microsoft.Extensions.Options;
@@ -13,26 +12,23 @@ public class PaymentProcessor : IPaymentProcessor
     private readonly IPaymentExecutor _executor;
     private readonly IProcessTracker _processTracker;
     private readonly ProcessingSettings _processingSettings;
-    private readonly RetrySettings _retrySettings;
     private readonly ILogger<PaymentProcessor> _logger;
     private readonly SemaphoreSlim _semaphore;
     
     private DateTime? _lastProcessedAt;
-    private int _totalProcessedInSession;
+    private int _totalStartedInSession;
 
     public PaymentProcessor(
         IPaymentRepository repository,
         IPaymentExecutor executor,
         IProcessTracker processTracker,
         IOptions<ProcessingSettings> processingSettings,
-        IOptions<RetrySettings> retrySettings,
         ILogger<PaymentProcessor> logger)
     {
         _repository = repository;
         _executor = executor;
         _processTracker = processTracker;
         _processingSettings = processingSettings.Value;
-        _retrySettings = retrySettings.Value;
         _logger = logger;
         _semaphore = new SemaphoreSlim(_processingSettings.MaxConcurrentProcesses);
     }
@@ -41,8 +37,8 @@ public class PaymentProcessor : IPaymentProcessor
     {
         try
         {
-            // First, cleanup any stale processes
-            await CleanupStaleProcessesAsync(cancellationToken);
+            // First, check tracked processes and clean up completed ones
+            await CheckTrackedProcessesAsync(cancellationToken);
             
             // Calculate available slots
             var availableSlots = _semaphore.CurrentCount;
@@ -66,13 +62,17 @@ public class PaymentProcessor : IPaymentProcessor
             _logger.LogInformation("Found {Count} pending requests. Available slots: {Slots}", 
                 pendingRequests.Count, availableSlots);
             
-            // Process each request
-            var tasks = pendingRequests
-                .Where(r => !_processTracker.IsTracked(r.Serial))
-                .Select(request => ProcessRequestAsync(request, cancellationToken))
-                .ToList();
-            
-            await Task.WhenAll(tasks);
+            // Start processes for requests that aren't already being tracked
+            foreach (var request in pendingRequests)
+            {
+                if (_processTracker.IsTracked(request.Serial))
+                {
+                    _logger.LogDebug("Serial {Serial} already has a running process", request.Serial);
+                    continue;
+                }
+                
+                await StartProcessForRequestAsync(request, cancellationToken);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -85,7 +85,7 @@ public class PaymentProcessor : IPaymentProcessor
         }
     }
 
-    private async Task ProcessRequestAsync(PaymentRequest request, CancellationToken cancellationToken)
+    private async Task StartProcessForRequestAsync(Models.PaymentRequest request, CancellationToken cancellationToken)
     {
         var acquired = await _semaphore.WaitAsync(0, cancellationToken);
         if (!acquired)
@@ -96,69 +96,85 @@ public class PaymentProcessor : IPaymentProcessor
         
         try
         {
-            _logger.LogInformation("Processing serial {Serial}", request.Serial);
+            _logger.LogInformation("Starting process for serial {Serial}", request.Serial);
             
-            // Execute the payment processing
-            var result = await _executor.ExecuteAsync(request, cancellationToken);
+            var pid = await _executor.StartProcessAsync(request, cancellationToken);
             
-            // Update database based on result
-            if (result.Success)
+            if (pid.HasValue)
             {
-                await _repository.UpdateResultAsync(request.Serial, result.ExitCode, null, cancellationToken);
                 _lastProcessedAt = DateTime.UtcNow;
-                Interlocked.Increment(ref _totalProcessedInSession);
-                
-                _logger.LogInformation("Serial {Serial} processed successfully. Duration: {Duration}", 
-                    request.Serial, result.Duration);
+                Interlocked.Increment(ref _totalStartedInSession);
+                _logger.LogInformation("Process started for serial {Serial} with PID {Pid}", request.Serial, pid.Value);
             }
             else
             {
-                await HandleFailedExecutionAsync(request, result, cancellationToken);
+                _logger.LogWarning("Failed to start process for serial {Serial}", request.Serial);
+                _semaphore.Release();
             }
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error processing serial {Serial}", request.Serial);
-            await HandleFailedExecutionAsync(request, 
-                ExecutionResult.Failed(request.Serial, ex.Message, TimeSpan.Zero), 
-                cancellationToken);
-        }
-        finally
-        {
+            _logger.LogError(ex, "Error starting process for serial {Serial}", request.Serial);
             _semaphore.Release();
         }
     }
 
-    private async Task HandleFailedExecutionAsync(PaymentRequest request, ExecutionResult result, CancellationToken cancellationToken)
+    private async Task CheckTrackedProcessesAsync(CancellationToken cancellationToken)
     {
-        var retryCount = request.RetryCount + 1;
+        var timeout = TimeSpan.FromMinutes(_processingSettings.ProcessTimeoutMinutes);
+        var trackedProcesses = _processTracker.GetTrackedProcesses();
         
-        if (retryCount >= _retrySettings.MaxAttempts && _retrySettings.MarkFailedAfterMaxAttempts)
+        foreach (var tracked in trackedProcesses)
         {
-            _logger.LogWarning("Serial {Serial} exceeded max retry attempts ({Max}). Marking as failed.", 
-                request.Serial, _retrySettings.MaxAttempts);
-            await _repository.MarkAsFailedAsync(request.Serial, result.ErrorMessage, cancellationToken);
-        }
-        else
-        {
-            _logger.LogWarning("Serial {Serial} failed (attempt {Attempt}/{Max}). Will retry. Error: {Error}", 
-                request.Serial, retryCount, _retrySettings.MaxAttempts, result.ErrorMessage);
-            await _repository.IncrementRetryCountAsync(request.Serial, result.ErrorMessage, cancellationToken);
+            // Check if process completed (DB shows not pending anymore)
+            var stillPending = await _repository.IsStillPendingAsync(tracked.Serial, cancellationToken);
+            
+            if (!stillPending)
+            {
+                // Process completed successfully (checkinout.exe updated the DB)
+                _logger.LogInformation("Serial {Serial} completed successfully (DB updated by checkinout.exe)", tracked.Serial);
+                await CleanupTrackedProcessAsync(tracked, cancellationToken);
+                continue;
+            }
+            
+            // Check if process exited
+            if (tracked.HasExited)
+            {
+                _logger.LogDebug("Process for serial {Serial} exited but DB still pending - checkinout.exe may still be processing", 
+                    tracked.Serial);
+                // Don't cleanup yet - let it be picked up again if needed
+                await CleanupTrackedProcessAsync(tracked, cancellationToken);
+                continue;
+            }
+            
+            // Check for timeout (hung process)
+            if (tracked.Elapsed > timeout)
+            {
+                _logger.LogWarning("Process for serial {Serial} exceeded timeout ({Timeout}). Killing PID {Pid}...", 
+                    tracked.Serial, timeout, tracked.ProcessId);
+                
+                try
+                {
+                    tracked.Process.Kill(entireProcessTree: true);
+                    _logger.LogInformation("Killed hung process PID {Pid} for serial {Serial}", 
+                        tracked.ProcessId, tracked.Serial);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to kill process PID {Pid} for serial {Serial}", 
+                        tracked.ProcessId, tracked.Serial);
+                }
+                
+                await CleanupTrackedProcessAsync(tracked, cancellationToken);
+            }
         }
     }
 
-    public async Task CleanupStaleProcessesAsync(CancellationToken cancellationToken = default)
+    private async Task CleanupTrackedProcessAsync(TrackedProcess tracked, CancellationToken cancellationToken)
     {
-        var timeout = TimeSpan.FromMinutes(_processingSettings.ProcessTimeoutMinutes);
-        var staleProcesses = await _processTracker.CleanupStaleAsync(timeout, cancellationToken);
-        
-        foreach (var stale in staleProcesses)
-        {
-            _logger.LogWarning("Cleaned up stale process for serial {Serial}. Was running for {Duration}", 
-                stale.Serial, stale.Elapsed);
-            
-            await _repository.IncrementRetryCountAsync(stale.Serial, "Process timed out and was killed", cancellationToken);
-        }
+        await _processTracker.UntrackAsync(tracked.Serial, cancellationToken);
+        tracked.Process.Dispose();
+        _semaphore.Release();
     }
 
     public ProcessingStatus GetStatus()
@@ -168,8 +184,7 @@ public class PaymentProcessor : IPaymentProcessor
             RunningProcesses = _processTracker.GetRunningCount(),
             MaxProcesses = _processingSettings.MaxConcurrentProcesses,
             LastProcessedAt = _lastProcessedAt,
-            TotalProcessedInSession = _totalProcessedInSession
+            TotalStartedInSession = _totalStartedInSession
         };
     }
 }
-

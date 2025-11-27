@@ -15,7 +15,6 @@ public static class ServiceCollectionExtensions
         // Configuration
         services.Configure<DatabaseSettings>(configuration.GetSection(DatabaseSettings.SectionName));
         services.Configure<ProcessingSettings>(configuration.GetSection(ProcessingSettings.SectionName));
-        services.Configure<RetrySettings>(configuration.GetSection(RetrySettings.SectionName));
         services.Configure<HealthCheckSettings>(configuration.GetSection(HealthCheckSettings.SectionName));
         services.Configure<LoggingSettings>(configuration.GetSection(LoggingSettings.SectionName));
         
@@ -45,10 +44,6 @@ public static class ServiceCollectionExtensions
         else if (processingSettings.UseMocks || processingSettings.ExecutionMode == ExecutionMode.Mock)
         {
             services.AddSingleton<IPaymentExecutor, MockPaymentExecutor>();
-        }
-        else if (processingSettings.ExecutionMode == ExecutionMode.Internal)
-        {
-            services.AddSingleton<IPaymentExecutor, InternalPaymentExecutor>();
         }
         else
         {
