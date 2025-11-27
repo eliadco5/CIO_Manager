@@ -75,11 +75,16 @@ public class PaymentProcessor : IPaymentProcessor
                     continue;
                 }
                 
-                // Skip if exceeded max tries
+                // Check if exceeded max tries - mark in DB and skip
                 if (_retryTracker.HasExceededMaxTries(request.Serial, _processingSettings.MaxTriesPerSerial))
                 {
-                    _logger.LogWarning("Serial {Serial} exceeded max tries ({Max}). Skipping until service restart.", 
-                        request.Serial, _processingSettings.MaxTriesPerSerial);
+                    if (!_retryTracker.IsMarkedInDb(request.Serial))
+                    {
+                        _logger.LogWarning("Serial {Serial} exceeded max tries ({Max}). Marking as failed in DB (c_result = -100)", 
+                            request.Serial, _processingSettings.MaxTriesPerSerial);
+                        await _repository.MarkAsExceededMaxTriesAsync(request.Serial, cancellationToken);
+                        _retryTracker.MarkAsInDb(request.Serial);
+                    }
                     continue;
                 }
                 

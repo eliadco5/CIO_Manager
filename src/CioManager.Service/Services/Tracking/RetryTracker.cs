@@ -7,6 +7,8 @@ public interface IRetryTracker
     int GetTryCount(long serial);
     void IncrementTryCount(long serial);
     bool HasExceededMaxTries(long serial, int maxTries);
+    bool IsMarkedInDb(long serial);
+    void MarkAsInDb(long serial);
     void Reset(long serial);
     void ResetAll();
 }
@@ -48,6 +50,24 @@ public class RetryTracker : IRetryTracker
         return count >= maxTries;
     }
 
+    public bool IsMarkedInDb(long serial)
+    {
+        return _retryInfo.TryGetValue(serial, out var info) && info.MarkedInDb;
+    }
+
+    public void MarkAsInDb(long serial)
+    {
+        _retryInfo.AddOrUpdate(
+            serial,
+            _ => new RetryInfo { MarkedInDb = true },
+            (_, existing) =>
+            {
+                existing.MarkedInDb = true;
+                return existing;
+            });
+        _logger.LogDebug("Serial {Serial} marked as updated in DB", serial);
+    }
+
     public void Reset(long serial)
     {
         if (_retryInfo.TryRemove(serial, out _))
@@ -67,6 +87,6 @@ public class RetryTracker : IRetryTracker
     {
         public int TryCount { get; set; }
         public DateTime LastAttempt { get; set; }
+        public bool MarkedInDb { get; set; }
     }
 }
-
