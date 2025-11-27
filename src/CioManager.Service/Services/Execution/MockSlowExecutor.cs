@@ -27,11 +27,8 @@ public class MockSlowExecutor : IPaymentExecutor
 
     public bool CanExecute(PaymentRequest request) => true;
 
-    public async Task<ExecutionResult> ExecuteAsync(PaymentRequest request, CancellationToken cancellationToken = default)
+    public async Task<long?> StartProcessAsync(PaymentRequest request, CancellationToken cancellationToken = default)
     {
-        var startTime = DateTime.UtcNow;
-        Process? process = null;
-
         try
         {
             // Spawn a real process - ping localhost with long timeout (will be killed)
@@ -42,18 +39,16 @@ public class MockSlowExecutor : IPaymentExecutor
                     ? "-n 60 127.0.0.1"  // Windows: 60 pings
                     : "-c 60 127.0.0.1", // Linux: 60 pings
                 UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
+                CreateNoWindow = true
             };
 
-            process = new Process { StartInfo = startInfo };
+            var process = new Process { StartInfo = startInfo };
             
             _logger.LogInformation("MockSlow: Starting ping process for serial {Serial}", request.Serial);
 
             if (!process.Start())
             {
-                return ExecutionResult.Failed(request.Serial, "Failed to start process", TimeSpan.Zero);
+                return null;
             }
 
             // Track the process
@@ -61,8 +56,7 @@ public class MockSlowExecutor : IPaymentExecutor
             {
                 Serial = request.Serial,
                 Process = process,
-                StartedAt = DateTime.UtcNow,
-                RetryCount = request.RetryCount
+                StartedAt = DateTime.UtcNow
             };
 
             await _processTracker.TrackAsync(trackedProcess, cancellationToken);
@@ -70,54 +64,12 @@ public class MockSlowExecutor : IPaymentExecutor
             _logger.LogInformation("MockSlow: Process PID {Pid} started for serial {Serial}", 
                 process.Id, request.Serial);
 
-            // Wait for exit with short timeout (to test killing)
-            var timeout = TimeSpan.FromSeconds(5); // Short timeout to test kill
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(timeout);
-
-            try
-            {
-                await process.WaitForExitAsync(timeoutCts.Token);
-                var duration = DateTime.UtcNow - startTime;
-
-                _logger.LogInformation("MockSlow: Process exited normally for serial {Serial}", request.Serial);
-                return ExecutionResult.Successful(request.Serial, process.ExitCode, duration);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                _logger.LogWarning("MockSlow: Process timed out for serial {Serial}. Killing PID {Pid}...", 
-                    request.Serial, process.Id);
-
-                try
-                {
-                    if (!process.HasExited)
-                    {
-                        process.Kill(entireProcessTree: true);
-                        _logger.LogInformation("MockSlow: Successfully killed PID {Pid} for serial {Serial}", 
-                            process.Id, request.Serial);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "MockSlow: Failed to kill process PID {Pid}", process.Id);
-                }
-
-                return ExecutionResult.Failed(request.Serial, "Process timed out and was killed", DateTime.UtcNow - startTime);
-            }
+            return process.Id;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "MockSlow: Error for serial {Serial}", request.Serial);
-            return ExecutionResult.Failed(request.Serial, ex.Message, DateTime.UtcNow - startTime);
-        }
-        finally
-        {
-            if (process != null)
-            {
-                await _processTracker.UntrackAsync(request.Serial, cancellationToken);
-                process.Dispose();
-            }
+            return null;
         }
     }
 }
-

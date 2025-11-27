@@ -29,7 +29,7 @@ public class ProcessingHealthCheck : IHealthCheck
                 ["runningProcesses"] = status.RunningProcesses,
                 ["maxProcesses"] = status.MaxProcesses,
                 ["availableSlots"] = status.AvailableSlots,
-                ["totalProcessedInSession"] = status.TotalProcessedInSession
+                ["totalStartedInSession"] = status.TotalStartedInSession
             };
             
             if (status.LastProcessedAt.HasValue)

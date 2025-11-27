@@ -34,6 +34,7 @@ public static class ServiceCollectionExtensions
         
         // Services
         services.AddSingleton<IProcessTracker, ProcessTracker>();
+        services.AddSingleton<IRetryTracker, RetryTracker>();
         services.AddSingleton<IPaymentProcessor, PaymentProcessor>();
         
         // Executor - based on configuration

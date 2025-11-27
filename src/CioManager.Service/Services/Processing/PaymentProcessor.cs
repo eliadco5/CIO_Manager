@@ -11,6 +11,7 @@ public class PaymentProcessor : IPaymentProcessor
     private readonly IPaymentRepository _repository;
     private readonly IPaymentExecutor _executor;
     private readonly IProcessTracker _processTracker;
+    private readonly IRetryTracker _retryTracker;
     private readonly ProcessingSettings _processingSettings;
     private readonly ILogger<PaymentProcessor> _logger;
     private readonly SemaphoreSlim _semaphore;
@@ -22,12 +23,14 @@ public class PaymentProcessor : IPaymentProcessor
         IPaymentRepository repository,
         IPaymentExecutor executor,
         IProcessTracker processTracker,
+        IRetryTracker retryTracker,
         IOptions<ProcessingSettings> processingSettings,
         ILogger<PaymentProcessor> logger)
     {
         _repository = repository;
         _executor = executor;
         _processTracker = processTracker;
+        _retryTracker = retryTracker;
         _processingSettings = processingSettings.Value;
         _logger = logger;
         _semaphore = new SemaphoreSlim(_processingSettings.MaxConcurrentProcesses);
@@ -65,9 +68,18 @@ public class PaymentProcessor : IPaymentProcessor
             // Start processes for requests that aren't already being tracked
             foreach (var request in pendingRequests)
             {
+                // Skip if already has a running process
                 if (_processTracker.IsTracked(request.Serial))
                 {
                     _logger.LogDebug("Serial {Serial} already has a running process", request.Serial);
+                    continue;
+                }
+                
+                // Skip if exceeded max tries
+                if (_retryTracker.HasExceededMaxTries(request.Serial, _processingSettings.MaxTriesPerSerial))
+                {
+                    _logger.LogWarning("Serial {Serial} exceeded max tries ({Max}). Skipping until service restart.", 
+                        request.Serial, _processingSettings.MaxTriesPerSerial);
                     continue;
                 }
                 
@@ -96,7 +108,12 @@ public class PaymentProcessor : IPaymentProcessor
         
         try
         {
-            _logger.LogInformation("Starting process for serial {Serial}", request.Serial);
+            var tryCount = _retryTracker.GetTryCount(request.Serial) + 1;
+            _logger.LogInformation("Starting process for serial {Serial} (attempt {Try}/{Max})", 
+                request.Serial, tryCount, _processingSettings.MaxTriesPerSerial);
+            
+            // Increment try count BEFORE starting
+            _retryTracker.IncrementTryCount(request.Serial);
             
             var pid = await _executor.StartProcessAsync(request, cancellationToken);
             
@@ -133,6 +150,7 @@ public class PaymentProcessor : IPaymentProcessor
             {
                 // Process completed successfully (checkinout.exe updated the DB)
                 _logger.LogInformation("Serial {Serial} completed successfully (DB updated by checkinout.exe)", tracked.Serial);
+                _retryTracker.Reset(tracked.Serial); // Clear retry count on success
                 await CleanupTrackedProcessAsync(tracked, cancellationToken);
                 continue;
             }
@@ -140,9 +158,8 @@ public class PaymentProcessor : IPaymentProcessor
             // Check if process exited
             if (tracked.HasExited)
             {
-                _logger.LogDebug("Process for serial {Serial} exited but DB still pending - checkinout.exe may still be processing", 
+                _logger.LogDebug("Process for serial {Serial} exited but DB still pending - will retry on next cycle", 
                     tracked.Serial);
-                // Don't cleanup yet - let it be picked up again if needed
                 await CleanupTrackedProcessAsync(tracked, cancellationToken);
                 continue;
             }
